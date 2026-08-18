@@ -1,0 +1,86 @@
+[package]
+name = "neuro_surgeon_bybit"
+version = "0.1.0"
+edition = "2021"
+description = "Neuro-Surgeon Bybit: hot path + full engine in Rust, low latency"
+
+[features]
+live_test = []
+
+[lib]
+name = "neuro_surgeon_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "neuro_surgeon_bybit"
+path = "src/main.rs"
+
+[[bin]]
+name = "latency_mark_order"
+path = "src/bin/latency_mark_order.rs"
+
+[[bin]]
+name = "latency_report_hourly"
+path = "src/bin/latency_report_hourly.rs"
+
+[[bin]]
+name = "latency_backfill_summary"
+path = "src/bin/latency_backfill_summary.rs"
+
+[[bin]]
+name = "trade_lifecycle_report"
+path = "src/bin/trade_lifecycle_report.rs"
+
+[[bin]]
+name = "trade_expectancy"
+path = "src/bin/trade_expectancy.rs"
+
+[[bin]]
+name = "trade_cost_audit"
+path = "src/bin/trade_cost_audit.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.21", features = ["rustls-tls-native-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.11", features = ["json", "rustls-tls"], default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.21"
+hmac = "0.12"
+sha2 = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+once_cell = "1.19"
+dotenvy = "0.15"
+chrono = "0.4"
+urlencoding = "2"
+axum = "0.7"
+tower-http = { version = "0.5", features = ["util"] }
+async-trait = "0.1"
+hex = "0.4"
+flume = "0.11"
+crossbeam-channel = "0.5"
+crossbeam-queue = "0.3"
+arrayvec = { version = "0.7", features = ["serde"] }
+smallvec = "1.13"
+core_affinity = "0.8"
+dashmap = "5.5"
+hdrhistogram = "7.5"
+bincode = "1.3"
+arc-swap = "1.7"
+libc = "0.2"
+rustc-hash = "2.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust_decimal = { version = "1.36", features = ["serde"] }
+
+[dev-dependencies]
+hdrhistogram = "7.5"
+tempfile = "3"
+rust_decimal_macros = "1.36"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3

@@ -1,0 +1,49 @@
+{
+  "general": {
+    "balance_sync_interval_sec": 60
+  },
+  "risk_management": {
+    "max_concurrent_trades": 3
+  },
+  "exchange": "bybit",
+  "bybit_testnet": false,
+  "bybit_demo": true,
+  "sentinel_live_trading": false,
+  "regime_er_period": 50,
+  "vpin_enter": 0.55,
+  "vpin_exit": 0.40,
+  "vpin_cooldown_sec": 60,
+  "vpin_notify_cooldown_ms": 1800000,
+  "obi_min_long": 0.05,
+  "obi_min_short": 0.05,
+  "adaptive_spread_enabled": true,
+  "orderbook_stale_ms": 5000,
+  "spread_adaptive_ring_floor_pct": 0.025,
+  "momentum_v2_block_flat_regime": false,
+  "momentum_v2_flat_position_mult": 0.25,
+  "momentum_v2_disable_toxic_after_tp0": true,
+  "momentum_v2_disable_toxic_until_tp0": true,
+  "momentum_v2_be_offset_r": 0.15,
+  "maker_escape_bps": 15,
+  "maker_escape_enabled": true,
+  "regime_exit_obi_threshold_mult": 1.5,
+  "regime_exit_score_vel_mult": 0.5,
+  "maker_escape_velocity_mult": 0.3,
+  "p6_dynamic_obi_min_mult": 0.7,
+  "p6_dynamic_obi_max_mult": 2.0,
+  "wall_ratio_threshold": 0.5,
+  "wall_vs_other_mult": 2.0,
+  "signal_cooldown_base_ms": 30000,
+  "signal_cooldown_min_ms": 0,
+  "signal_cooldown_max_ms": 0,
+  "signal_cooldown_loss_streak": 3,
+  "signal_cooldown_loss_mult": 1.5,
+  "time_exit_seconds": {
+    "MOMENTUM_V2": 300,
+    "ABSORPTION": 300,
+    "VACUUM": 300
+  },
+  "market_filters": {
+    "spread_guard_max_pct": 0.06
+  }
+}

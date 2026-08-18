@@ -1,0 +1,2476 @@
+//! Sentinel 3.0: Gateway Thread — приём OrderCommand, проверка latency kill-switch, исполнение через ExchangeClient.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::atr_cache::AtrCache;
+use crate::bybit;
+use crate::config::Config;
+use crate::execution_dedup::FillEventDedup;
+use crate::order_rtt_tracker::OrderRttTracker;
+use crate::risk_coordinator::RiskEmergencyHandle;
+use crate::risk_gate::RiskGate;
+use crate::sequence_manager::SequenceManager;
+use crate::shadow_ledger::ShadowLedger;
+
+/// Карта ожидания WS-подтверждения IOC fill.
+/// Ключ: `orderLinkId` (известен до отправки REST-запроса).
+/// Значение: oneshot для `(fill_price, exec_qty_delta, cum_exec_qty)` — `cum` совпадает с ключом дедупа WS.
+/// Private WS при исполнении ордера кладёт данные в канал → IOC handler продолжает без REST polling.
+pub type IocFillWaiters = dashmap::DashMap<String, tokio::sync::oneshot::Sender<(f64, f64, f64)>>;
+
+#[inline]
+fn gateway_wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// REST-снимок позиции перед Open*: блокируем и дубль в ту же сторону (иначе Bybit принимает второй ордер → двойной сайз).
+fn veto_reason_if_existing_position_blocks_open(
+    existing_res: Result<Option<(String, f64, String)>, String>,
+    direction_long: bool,
+) -> Option<String> {
+    match existing_res {
+        Ok(Some((side, contracts, _))) => {
+            if !contracts.is_finite() || contracts.abs() < 1e-9 {
+                return None;
+            }
+            let same_long = direction_long && side.eq_ignore_ascii_case("long");
+            let same_short = !direction_long && side.eq_ignore_ascii_case("short");
+            if same_long || same_short {
+                return Some(format!(
+                    "position already open: {} size={:.6}",
+                    side, contracts
+                ));
+            }
+            let opposite = (direction_long && side.eq_ignore_ascii_case("short"))
+                || (!direction_long && side.eq_ignore_ascii_case("long"));
+            if opposite {
+                return Some(format!("opposite position exists: {}", side));
+            }
+            None
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(
+                "[SENTINEL_GW] get_position_for_symbol before open failed: {} — proceed (no veto)",
+                e
+            );
+            None
+        }
+    }
+}
+
+/// Округление вниз до шага объёма (qty_step / lot_sz). Избегает ошибки 10001 на Bybit.
+fn floor_to_step(qty: f64, step: f64) -> f64 {
+    if step <= 0.0 {
+        return qty;
+    }
+    (qty / step).floor() * step
+}
+
+#[inline]
+fn round_price_to_tick(px: f64, tick: f64) -> f64 {
+    if !px.is_finite() || tick <= 0.0 {
+        return px;
+    }
+    (px / tick).round() * tick
+}
+
+/// Лестница reduce-only TP на бирже. Если tp0/tp1 после `floor` не проходят `qty_step` / `min_sz`,
+/// схлопываем все ноги в **один** лимит по цене **VWA** (веса из `tp_close_pcts`), чтобы не плодить
+/// `[SENTINEL_TP_SKIP]` на малых позициях (например 0.01 ETH при шаге 0.01).
+fn sentinel_tp_ladder_plan(
+    fill_sz: f64,
+    tp_prices: &[f64],
+    tp_close_pcts: &[f64],
+    qty_step: f64,
+    min_sz: f64,
+    tick_sz: f64,
+) -> Vec<(f64, f64, Option<usize>)> {
+    let n = tp_prices.len().min(tp_close_pcts.len()).min(3);
+    if n == 0 || fill_sz <= 0.0 || !fill_sz.is_finite() {
+        return Vec::new();
+    }
+    let mut tp_qtys: Vec<f64> = Vec::with_capacity(n);
+    for i in 0..n {
+        let close_pct = tp_close_pcts[i];
+        let qty = if i + 1 < n {
+            floor_to_step(fill_sz * close_pct, qty_step)
+        } else {
+            let sum_prev: f64 = tp_qtys.iter().sum();
+            floor_to_step((fill_sz - sum_prev).max(0.0), qty_step)
+        };
+        tp_qtys.push(qty);
+    }
+    let need_merge = (0..n.saturating_sub(1)).any(|i| {
+        tp_qtys
+            .get(i)
+            .map(|q| *q < qty_step || *q < min_sz)
+            .unwrap_or(true)
+    });
+    if !need_merge {
+        let mut out = Vec::new();
+        for i in 0..n {
+            let q = tp_qtys[i];
+            let p = tp_prices[i];
+            if q >= qty_step && q >= min_sz {
+                out.push((p, q, Some(i)));
+            }
+        }
+        return out;
+    }
+    let sp: f64 = tp_close_pcts.iter().take(n).sum();
+    if sp <= 1e-18 {
+        return Vec::new();
+    }
+    let mut w = 0.0_f64;
+    for i in 0..n {
+        w += tp_prices[i] * tp_close_pcts[i];
+    }
+    w /= sp;
+    let w = round_price_to_tick(w, tick_sz);
+    let q = floor_to_step(fill_sz, qty_step);
+    tracing::info!(
+        target: "strategy",
+        "[SENTINEL_TP_MERGE] fill_sz={:.6} → single reduce-only @ px={} qty={} (qty_step={} min_sz={} legs={})",
+        fill_sz,
+        w,
+        q,
+        qty_step,
+        min_sz,
+        n
+    );
+    if q >= qty_step && q >= min_sz {
+        return vec![(w, q, None)];
+    }
+    Vec::new()
+}
+
+/// Параллельное выставление лестницы reduce-only TP-ордеров.
+/// Возвращает (price, qty) только для именованных (не MERGED) успешно выставленных ног.
+async fn place_tps_parallel(
+    symbol: &str,
+    client: Arc<dyn crate::exchange::ExchangeClient + Send + Sync>,
+    plan: Vec<(f64, f64, Option<usize>)>,
+    close_side: &str,
+) -> Vec<(f64, f64)> {
+    use futures_util::future::join_all;
+    let sym = symbol.to_string();
+    let side = close_side.to_string();
+    let futures: Vec<_> = plan
+        .into_iter()
+        .map(|(price, qty, leg)| {
+            let client = client.clone();
+            let sym = sym.clone();
+            let side = side.clone();
+            async move {
+                let res = client
+                    .place_limit_order_reduce_only(&sym, &side, qty, price)
+                    .await;
+                (price, qty, leg, res)
+            }
+        })
+        .collect();
+    let results = join_all(futures).await;
+    let mut tp_placed = Vec::new();
+    for (price, qty, leg, result) in results {
+        let tag = leg
+            .map(|i| format!("tp{}", i))
+            .unwrap_or_else(|| "MERGED".to_string());
+        match result {
+            Ok(oid) => {
+                tracing::info!(
+                    "[SENTINEL_TP_OK] {} {}={} qty={} order_id={:?}",
+                    sym,
+                    tag,
+                    price,
+                    qty,
+                    oid
+                );
+                if leg.is_some() {
+                    tp_placed.push((price, qty));
+                }
+            }
+            Err(e) => tracing::warn!(
+                "[SENTINEL_TP_ERR] {} {}={} qty={} error: {}",
+                sym,
+                tag,
+                price,
+                qty,
+                e
+            ),
+        }
+    }
+    tp_placed
+}
+
+/// TP после fill открытия: **MOMENTUM_V2** всегда по `tp_ratios` из команды (`momentum_v2_tp*_r` в JSON),
+/// а не по `absorption_tp*_atr_mult` (в `Config` часто 0 — лестница по факту не из конфига M2).
+fn tp_prices_for_open_fill(
+    fill_px: f64,
+    direction_long: bool,
+    sl_pct: f64,
+    tp_ratios: &[f64],
+    strategy_name: &str,
+    atr: f64,
+    fill_sz: f64,
+    ct_val: f64,
+    config: &Config,
+) -> Vec<f64> {
+    if strategy_name == "MOMENTUM_V2" {
+        tracing::debug!(
+            target: "strategy",
+            "[SENTINEL_TP_M2_R] symbol_strategy=MOMENTUM_V2 fill={:.8} sl_pct_cmd={:.5} tp_ratios={:?}",
+            fill_px,
+            sl_pct,
+            tp_ratios
+        );
+        return engine::calc_tp_prices(
+            fill_px,
+            sl_pct,
+            tp_ratios,
+            direction_long,
+            config.exchange_fee_total,
+            config.be_extra_tick_pct,
+        );
+    }
+    if atr > 0.0 {
+        let (tp0_m, tp1_m, tp2_m) = match strategy_name {
+            "VACUUM" => (
+                config.vacuum_tp0_atr_mult,
+                config.vacuum_tp1_atr_mult,
+                config.vacuum_tp2_atr_mult,
+            ),
+            _ => (
+                config.absorption_tp0_atr_mult,
+                config.absorption_tp1_atr_mult,
+                config.absorption_tp2_atr_mult,
+            ),
+        };
+        return engine::calc_tp_prices_atr(
+            fill_px,
+            direction_long,
+            atr,
+            sl_pct,
+            config.app.sentinel.sl_atr_mult,
+            tp0_m,
+            tp1_m,
+            tp2_m,
+            config.exchange_fee_total,
+            config.be_extra_tick_pct,
+            config.app.sentinel.min_tp_usdt,
+            ct_val,
+            fill_sz,
+        );
+    }
+    tracing::warn!(
+        "[SENTINEL_TP_FALLBACK] {} ATR=0, using R-ratio ladder",
+        strategy_name
+    );
+    engine::calc_tp_prices(
+        fill_px,
+        sl_pct,
+        tp_ratios,
+        direction_long,
+        config.exchange_fee_total,
+        config.be_extra_tick_pct,
+    )
+}
+
+/// R для текста уведомления: |TP − entry| / |entry − SL| по фактическим ценам после fill.
+/// Не смешивать с `tp_ratios` в `OrderCommand` — при `tp0_r=0` лестница всё равно может быть
+/// подтянута `calc_tp_prices` / BE-guard, а в TG тогда ошибочно печаталось «R=0.0».
+#[inline]
+fn effective_tp_r_for_notify(fill_px: f64, sl_px: f64, tp_px: f64, direction_long: bool) -> f64 {
+    let risk = (fill_px - sl_px).abs();
+    if !risk.is_finite() || risk < 1e-12 {
+        return 0.0;
+    }
+    let reward = if direction_long {
+        tp_px - fill_px
+    } else {
+        fill_px - tp_px
+    };
+    if !reward.is_finite() || reward <= 0.0 {
+        return 0.0;
+    }
+    reward / risk
+}
+
+/// 110007/InsufficientAB: 1) попытка сразу, 2) через 500 ms — 95%, 3) через 2000 ms — 80%, затем `[ORDER_ABORT]`.
+async fn place_open_with_margin_backoff<F, Fut>(
+    symbol: &str,
+    initial_contracts: f64,
+    min_sz: f64,
+    lot_sz: f64,
+    order_rtt: Option<&Arc<OrderRttTracker>>,
+    mut place: F,
+) -> Result<Option<String>, String>
+where
+    F: FnMut(f64) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    let mut t1 = gateway_wall_ms();
+    let mut r = place(initial_contracts).await;
+    if let (Some(rt), Ok(Some(ref oid))) = (order_rtt, &r) {
+        if !oid.is_empty() {
+            rt.record_sent(oid.as_str(), t1);
+        }
+    }
+    if r.is_ok() {
+        return r;
+    }
+    let e0 = r.as_ref().err().map(|s| s.as_str()).unwrap_or("");
+    if !bybit::is_margin_balance_error(e0) {
+        return r;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let c1 = (initial_contracts * 0.95 / lot_sz).floor() * lot_sz;
+    let c1 = c1.max(min_sz);
+    t1 = gateway_wall_ms();
+    r = place(c1).await;
+    if let (Some(rt), Ok(Some(ref oid))) = (order_rtt, &r) {
+        if !oid.is_empty() {
+            rt.record_sent(oid.as_str(), t1);
+        }
+    }
+    if r.is_ok() {
+        return r;
+    }
+    let e1 = r.as_ref().err().map(|s| s.as_str()).unwrap_or("");
+    if !bybit::is_margin_balance_error(e1) {
+        return r;
+    }
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let c2 = (initial_contracts * 0.80 / lot_sz).floor() * lot_sz;
+    let c2 = c2.max(min_sz);
+    t1 = gateway_wall_ms();
+    r = place(c2).await;
+    if let (Some(rt), Ok(Some(ref oid))) = (order_rtt, &r) {
+        if !oid.is_empty() {
+            rt.record_sent(oid.as_str(), t1);
+        }
+    }
+    if r.is_ok() {
+        return r;
+    }
+    let e2 = r.as_ref().err().map(|s| s.as_str()).unwrap_or("");
+    if bybit::is_margin_balance_error(e2) {
+        tracing::error!(
+            target: "alerts",
+            "[ORDER_ABORT] reason=insufficient_balance retries=3 symbol={}",
+            symbol
+        );
+        return Err(format!("insufficient_balance after margin retries: {}", e2));
+    }
+    r
+}
+
+/// Позиция уже закрыта (TP/SL), а `UpdateSl` ещё в очереди — Bybit отвечает 10001 / zero position.
+fn bybit_err_is_zero_position_race(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    m.contains("10001") && m.contains("zero") && m.contains("position")
+}
+use crate::core::NotificationManager;
+use crate::engine;
+use crate::exchange::ExchangeClient;
+use crate::sentinel_types::{
+    close_fill_order_id, exit_reason_buf, gateway_reason_buf, order_id_buf, skip_reason_buf,
+    symbol_buf, GatewayResult, MakerFillEvent, OrderCommand, SymbolBuf,
+};
+use crate::slippage_tracker::{SlippageRecord, SlippageTracker};
+
+fn order_symbol(cmd: &OrderCommand) -> &str {
+    match cmd {
+        OrderCommand::OpenMarket { symbol, .. } => symbol.as_str(),
+        OrderCommand::OpenLimitIOC { symbol, .. } => symbol.as_str(),
+        OrderCommand::OpenMaker { symbol, .. } => symbol.as_str(),
+        OrderCommand::CloseMarket { symbol, .. } => symbol.as_str(),
+        OrderCommand::CancelOrder { symbol, .. } => symbol.as_str(),
+        OrderCommand::UpdateSl { symbol, .. } => symbol.as_str(),
+        OrderCommand::SmartExitCancelTpLimits { symbol, .. } => symbol.as_str(),
+        OrderCommand::SmartExitChasePlace { symbol, .. } => symbol.as_str(),
+        OrderCommand::SmartExitChaseAmend { symbol, .. } => symbol.as_str(),
+    }
+}
+
+fn order_sent_at_ms(cmd: &OrderCommand) -> u64 {
+    match cmd {
+        OrderCommand::OpenMarket { sent_at_ms, .. } => *sent_at_ms,
+        OrderCommand::OpenLimitIOC { sent_at_ms, .. } => *sent_at_ms,
+        OrderCommand::OpenMaker { sent_at_ms, .. } => *sent_at_ms,
+        OrderCommand::CloseMarket { sent_at_ms, .. } => *sent_at_ms,
+        OrderCommand::CancelOrder { sent_at_ms, .. } => *sent_at_ms,
+        OrderCommand::UpdateSl { sent_at_ms, .. } => *sent_at_ms,
+        OrderCommand::SmartExitCancelTpLimits { sent_at_ms, .. } => *sent_at_ms,
+        OrderCommand::SmartExitChasePlace { sent_at_ms, .. } => *sent_at_ms,
+        OrderCommand::SmartExitChaseAmend { sent_at_ms, .. } => *sent_at_ms,
+    }
+}
+
+/// Мс от `sent_at_ms` команды до текущего момента (для TG: signal → fill).
+#[inline]
+fn elapsed_since_sent_ms(sent_at_ms: u64) -> u64 {
+    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    now.saturating_sub(sent_at_ms)
+}
+
+fn is_open_command(cmd: &OrderCommand) -> bool {
+    matches!(
+        cmd,
+        OrderCommand::OpenMarket { .. }
+            | OrderCommand::OpenLimitIOC { .. }
+            | OrderCommand::OpenMaker { .. }
+    )
+}
+
+/// P0-2/P0-3: дедуп `Filled` + ограниченная блокировка на канале результатов.
+pub fn push_gateway_result(
+    tx: &flume::Sender<GatewayResult>,
+    res: GatewayResult,
+    dedup: &FillEventDedup,
+    timeout_ms: u64,
+    risk_emergency: Option<&RiskEmergencyHandle>,
+) {
+    if let GatewayResult::Filled {
+        ref order_id,
+        fill_size_cum,
+        ..
+    } = res
+    {
+        if !order_id.is_empty() {
+            let key = crate::execution_dedup::fill_dedup_key(order_id.as_str(), fill_size_cum);
+            if dedup.is_duplicate(&key) {
+                tracing::warn!(target: "alerts", "[EXEC_DEDUP] duplicate fill ignored key={}", key);
+                return;
+            }
+        }
+    }
+    if timeout_ms == 0 {
+        let _ = tx.send(res);
+        return;
+    }
+    match tx.send_timeout(res, Duration::from_millis(timeout_ms)) {
+        Ok(()) => {}
+        Err(flume::SendTimeoutError::Timeout(r)) => {
+            tracing::error!(
+                target: "alerts",
+                "[GATEWAY_RESULT_TIMEOUT] send blocked {}ms — emergency_only",
+                timeout_ms
+            );
+            if let Some(h) = risk_emergency {
+                h.set_emergency_only(true, "gateway_result_timeout");
+            }
+            let _ = tx.try_send(r);
+        }
+        Err(flume::SendTimeoutError::Disconnected(_)) => {}
+    }
+}
+
+/// P0-3: private WS — `try_send` на канал результатов; при серии `Full` → `emergency_only`.
+/// `true` если `Filled` ушёл в канал strategy (для `mark_seen` дедупа после доставки).
+pub fn push_gateway_result_ws_try(
+    tx: &flume::Sender<GatewayResult>,
+    res: GatewayResult,
+    risk_emergency: Option<&RiskEmergencyHandle>,
+    ws_drop_streak: &mut u32,
+    panic_threshold: u32,
+    exec_id: &str,
+    symbol: &str,
+) -> bool {
+    match tx.try_send(res) {
+        Ok(()) => {
+            *ws_drop_streak = 0;
+            true
+        }
+        Err(flume::TrySendError::Full(_)) => {
+            tracing::error!(
+                target: "alerts",
+                "[WS_RESULT_DROP] result channel full — financial Filled lost symbol={} execId={}",
+                symbol,
+                exec_id
+            );
+            *ws_drop_streak = ws_drop_streak.saturating_add(1);
+            if panic_threshold > 0 && *ws_drop_streak >= panic_threshold {
+                tracing::error!(
+                    target: "alerts",
+                    "[WS_RESULT_DROP] {} consecutive drops — emergency_only",
+                    panic_threshold
+                );
+                if let Some(h) = risk_emergency {
+                    h.set_emergency_only(true, "ws_result_drop_streak");
+                }
+                *ws_drop_streak = 0;
+            }
+            false
+        }
+        Err(flume::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+/// Запуск Gateway Thread: приём OrderCommand, проверка latency kill-switch, исполнение ордеров.
+/// P5: уведомление о выходе — Strategy → Notification Worker (`tx_notify`), не Gateway.
+/// rx_cancel_maker — Cancel-on-Invalid: Strategy шлёт symbol, если Maker-сигнал ABSORPTION перестал быть валидным (OBI/velocity).
+pub async fn run_gateway_thread(
+    rx: flume::Receiver<OrderCommand>,
+    tx_result: flume::Sender<GatewayResult>,
+    client: Arc<dyn ExchangeClient + Send + Sync>,
+    config: Arc<Config>,
+    notifications: Option<Arc<NotificationManager>>,
+    slippage_tracker: Option<Arc<SlippageTracker>>,
+    atr_cache: Option<Arc<AtrCache>>,
+    rx_cancel_maker: flume::Receiver<SymbolBuf>,
+    risk_gate: Option<Arc<RiskGate>>,
+    risk_emergency: Option<RiskEmergencyHandle>,
+    shadow_ledger: Option<Arc<ShadowLedger>>,
+    sequence_manager: Option<Arc<SequenceManager>>,
+    fill_event_dedup: Arc<FillEventDedup>,
+    rx_maker_fill: Option<flume::Receiver<MakerFillEvent>>,
+    order_rtt: Option<Arc<OrderRttTracker>>,
+    ioc_fill_waiters: Option<Arc<IocFillWaiters>>,
+) {
+    if let Some(core) = config.thread_affinity_gateway_core {
+        crate::thread_affinity::pin_current_thread_to_core(core);
+    }
+    let killswitch_ms = config.app.sentinel.latency_killswitch_ms;
+    let gw_timeout_ms = config.gateway_result_send_timeout_ms;
+    let send_res = |r: GatewayResult| {
+        push_gateway_result(
+            &tx_result,
+            r,
+            fill_event_dedup.as_ref(),
+            gw_timeout_ms,
+            risk_emergency.as_ref(),
+        );
+    };
+    while let Ok(cmd) = rx.recv_async().await {
+        let mut open_notional = 0.0f64;
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let sent_at = order_sent_at_ms(&cmd);
+        let age_ms = now_ms.saturating_sub(sent_at);
+        if killswitch_ms > 0 && age_ms > killswitch_ms {
+            let sym_log = order_symbol(&cmd);
+            tracing::warn!(
+                "[LATENCY_KILLSWITCH] {} age_ms={} > {}ms — не исполняем",
+                sym_log,
+                age_ms,
+                killswitch_ms
+            );
+            if let Some(ref n) = notifications {
+                let _ = n
+                    .send_warning_dedup(
+                        "sentinel_latency_killswitch",
+                        &format!(
+                            "Sentinel: команда устарела (age {}ms > {}ms), ордер не исполнен. Symbol: {}",
+                            age_ms, killswitch_ms, sym_log
+                        ),
+                        60,
+                    )
+                    .await;
+            }
+            send_res(GatewayResult::Error {
+                symbol: symbol_buf(sym_log),
+                reason: gateway_reason_buf(&format!(
+                    "latency_killswitch: age_ms={} > {}ms",
+                    age_ms, killswitch_ms
+                )),
+            });
+            continue;
+        }
+
+        if is_open_command(&cmd) {
+            // Notional для check_before_open: из команды (pre-calculated в Strategy, без await) или fallback через API.
+            let notional = match &cmd {
+                OrderCommand::OpenMarket { .. } => 0.0,
+                OrderCommand::OpenMaker {
+                    notional_usdt,
+                    symbol,
+                    contracts,
+                    entry_price,
+                    ..
+                } => {
+                    if let Some(n) = notional_usdt {
+                        *n
+                    } else {
+                        client
+                            .get_instrument_info_cached(symbol.as_str())
+                            .await
+                            .ok()
+                            .map(|(ct_val, _, _, _, _, _, _)| *contracts * *entry_price * ct_val)
+                            .unwrap_or(0.0)
+                    }
+                }
+                OrderCommand::OpenLimitIOC {
+                    notional_usdt,
+                    symbol,
+                    contracts,
+                    limit_price,
+                    ..
+                } => {
+                    if let Some(n) = notional_usdt {
+                        *n
+                    } else {
+                        client
+                            .get_instrument_info_cached(symbol.as_str())
+                            .await
+                            .ok()
+                            .map(|(ct_val, _, _, _, _, _, _)| *contracts * *limit_price * ct_val)
+                            .unwrap_or(0.0)
+                    }
+                }
+                _ => 0.0,
+            };
+            if let Some(ref rg) = risk_gate {
+                if let Err(reason) = rg.check_before_open(notional) {
+                    let sym = order_symbol(&cmd);
+                    tracing::warn!(
+                        "[RISK_GATE] {} blocked: {} (notional={:.0})",
+                        sym,
+                        reason.as_str(),
+                        notional
+                    );
+                    send_res(GatewayResult::Error {
+                        symbol: symbol_buf(sym),
+                        reason: gateway_reason_buf(&format!("risk_gate: {}", reason.as_str())),
+                    });
+                    continue;
+                }
+            }
+            if let Some(ref shadow) = shadow_ledger {
+                if notional > 0.0 && !shadow.reserve(notional) {
+                    let sym = order_symbol(&cmd);
+                    tracing::warn!(
+                        "[SHADOW_LEDGER] {} blocked: insufficient shadow balance (notional={:.0})",
+                        sym,
+                        notional
+                    );
+                    send_res(GatewayResult::Error {
+                        symbol: symbol_buf(sym),
+                        reason: gateway_reason_buf("shadow_ledger: insufficient balance"),
+                    });
+                    continue;
+                }
+            }
+            open_notional = notional;
+        }
+        if let Some(ref sm) = sequence_manager {
+            sm.next_sent_seq();
+        }
+
+        // P11: TpSlSetResult после Filled на открытие — иначе позиции ещё нет, tp_sl_confirmed теряется.
+        let mut tpsl_after_fill: Option<GatewayResult> = None;
+        let result = match &cmd {
+            OrderCommand::OpenMarket {
+                symbol,
+                direction_long,
+                contracts,
+                sl_pct,
+                sl_price: _,
+                tp_ratios,
+                tp_close_pcts,
+                strategy_name,
+                leverage,
+                order_link_id,
+                sent_at_ms: _,
+                entry_context,
+            } => {
+                let pos_chk = client.get_position_for_symbol(symbol.as_str()).await;
+                if let Some(reason) =
+                    veto_reason_if_existing_position_blocks_open(pos_chk, *direction_long)
+                {
+                    tracing::warn!(
+                        "[SENTINEL_SKIP] {} — open veto: {}",
+                        symbol.as_str(),
+                        reason
+                    );
+                    send_res(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf(&reason),
+                    });
+                    continue;
+                }
+                let mut contracts = *contracts;
+                if let Ok((_, min_sz, lot_sz, _, max_mkt_order_qty, _, _)) =
+                    client.get_instrument_info_cached(symbol.as_str()).await
+                {
+                    if max_mkt_order_qty > 0.0 {
+                        contracts = contracts.min(max_mkt_order_qty);
+                        contracts = (contracts / lot_sz).floor() * lot_sz;
+                        contracts = contracts.max(min_sz);
+                    }
+                }
+                let (_, min_sz, lot_sz, _, _, _, _) = client
+                    .get_instrument_info_cached(symbol.as_str())
+                    .await
+                    .unwrap_or((1.0, 0.001, 0.001, 0.0, 0.0, 0.0, 0.0));
+                // TP/SL reduce-only: must be opposite side (Bybit 110017 if same side)
+                let close_side = if *direction_long { "Sell" } else { "Buy" };
+                if let Some(ref sm) = sequence_manager {
+                    if !sm.is_open_allowed() {
+                        send_res(GatewayResult::Error {
+                            symbol: symbol.clone(),
+                            reason: gateway_reason_buf(&format!(
+                                "ledger_state: {:?} — open blocked",
+                                sm.state()
+                            )),
+                        });
+                        continue;
+                    }
+                }
+                let olid_mkt = order_link_id.clone();
+                let dir_long_mkt = *direction_long;
+                let place_result_mkt = place_open_with_margin_backoff(
+                    symbol.as_str(),
+                    contracts,
+                    min_sz,
+                    lot_sz,
+                    order_rtt.as_ref(),
+                    |qty| {
+                        let c = client.clone();
+                        let sym = symbol.clone();
+                        let ol = olid_mkt.clone();
+                        let side = if dir_long_mkt { "Buy" } else { "Sell" };
+                        async move {
+                            c.place_market_order(sym.as_str(), side, qty, None, Some(ol.as_str()))
+                                .await
+                        }
+                    },
+                )
+                .await;
+                match place_result_mkt {
+                    Ok(Some(order_id)) => {
+                        match client
+                            .verify_order_filled_with_timeout(
+                                symbol.as_str(),
+                                &order_id,
+                                5,
+                                None,
+                                true,
+                            )
+                            .await
+                        {
+                            Ok((_, fill_px, fill_sz, _)) => {
+                                // Strategy должна получить Filled(open) до лимитных TP: иначе private WS
+                                // может прислать исполнение TP раньше, pending_opens снимется по символу,
+                                // reduce-fill ошибочно пойдёт как вход → нет TP_LEG / SL в БУ.
+                                send_res(GatewayResult::Filled {
+                                    symbol: symbol.clone(),
+                                    fill_price: fill_px,
+                                    fill_size_delta: fill_sz,
+                                    fill_size_cum: fill_sz,
+                                    order_id: order_id_buf(&order_id),
+                                });
+                                let skip_predictive_tp = strategy_name.as_str()
+                                    == "PREDICTIVE_FLASH"
+                                    && config.app.predictive_flash.skip_exchange_tp;
+                                let atr = atr_cache
+                                    .as_ref()
+                                    .and_then(|c| {
+                                        c.get_fresh(
+                                            symbol.as_str(),
+                                            config.app.sentinel.atr_max_age_ms,
+                                        )
+                                    })
+                                    .unwrap_or(0.0);
+                                let sl_from_fill = engine::ensure_stop_loss_on_correct_side_atr(
+                                    fill_px,
+                                    *sl_pct,
+                                    *direction_long,
+                                    atr,
+                                    config.app.sentinel.sl_atr_mult,
+                                );
+                                let inst = client.get_instrument_info_cached(symbol.as_str()).await;
+                                let (ct_val, min_sz, qty_step, tick_sz) = inst
+                                    .map(|(ct, min, lot, _, _, tick, _)| {
+                                        let t = if tick > 0.0 { tick } else { 0.01 };
+                                        (ct, min, lot.max(0.001), t)
+                                    })
+                                    .unwrap_or((1.0, 0.001, 0.001, 0.01));
+                                let tp_prices = tp_prices_for_open_fill(
+                                    fill_px,
+                                    *direction_long,
+                                    *sl_pct,
+                                    tp_ratios.as_slice(),
+                                    strategy_name.as_str(),
+                                    atr,
+                                    fill_sz,
+                                    ct_val,
+                                    &config,
+                                );
+                                tracing::info!(
+                                    "[SENTINEL_OPEN] {} {} contracts={:.4} entry={} sl={} (from fill)",
+                                    symbol,
+                                    if *direction_long { "long" } else { "short" },
+                                    fill_sz,
+                                    fill_px,
+                                    sl_from_fill
+                                );
+                                let (tp_placed_mkt, ts_res) = if skip_predictive_tp {
+                                    tracing::info!(
+                                        target: "strategy",
+                                        "[PREDICTIVE_DEFER_TP] {} — exchange TP ladder skipped (OBI trail)",
+                                        symbol.as_str()
+                                    );
+                                    let ts = client
+                                        .set_trading_stop(
+                                            symbol.as_str(),
+                                            None,
+                                            Some(sl_from_fill),
+                                            Some(*direction_long),
+                                        )
+                                        .await;
+                                    (Vec::new(), ts)
+                                } else {
+                                    let plan = sentinel_tp_ladder_plan(
+                                        fill_sz,
+                                        tp_prices.as_slice(),
+                                        tp_close_pcts.as_slice(),
+                                        qty_step,
+                                        min_sz,
+                                        tick_sz,
+                                    );
+                                    let tp0 = tp_prices.get(0).copied().unwrap_or(0.0);
+                                    let tp1 = tp_prices.get(1).copied().unwrap_or(0.0);
+                                    let tp2 = tp_prices.get(2).copied().unwrap_or(0.0);
+                                    tracing::info!(
+                                        "[SENTINEL_TP] {} tp0={} tp1={} tp2={}",
+                                        symbol,
+                                        tp0,
+                                        tp1,
+                                        tp2
+                                    );
+                                    // TP-лестница и SL выставляются параллельно.
+                                    let (placed, ts) = tokio::join!(
+                                        place_tps_parallel(
+                                            symbol.as_str(),
+                                            client.clone(),
+                                            plan,
+                                            close_side,
+                                        ),
+                                        client.set_trading_stop(
+                                            symbol.as_str(),
+                                            None,
+                                            Some(sl_from_fill),
+                                            Some(*direction_long),
+                                        )
+                                    );
+                                    (placed, ts)
+                                };
+                                let ts_res = ts_res;
+                                tpsl_after_fill = Some(GatewayResult::TpSlSetResult {
+                                    symbol: symbol.clone(),
+                                    ok: ts_res.is_ok(),
+                                    detail: gateway_reason_buf(
+                                        ts_res.as_ref().err().map(|s| s.as_str()).unwrap_or(""),
+                                    ),
+                                });
+                                match ts_res {
+                                    Ok(()) => tracing::info!(
+                                        "[SENTINEL_SL_OK] {} sl={} (trading-stop)",
+                                        symbol,
+                                        sl_from_fill
+                                    ),
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "[SL_SET_ERR] {} after fill: {}",
+                                            symbol,
+                                            e
+                                        );
+                                        if let Some(ref n) = notifications {
+                                            let _ = n
+                                                .send_warning_dedup(
+                                                    "sl_not_set_after_fill",
+                                                    &format!(
+                                                        "⚠️ SL NOT SET for {} after fill — manual action required",
+                                                        symbol.as_str()
+                                                    ),
+                                                    300,
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                                if let Some(ref n) = notifications {
+                                    let side = if *direction_long { "long" } else { "short" };
+                                    let tp_levels_notify: Vec<(f64, f64, f64)> =
+                                        if skip_predictive_tp {
+                                            vec![]
+                                        } else {
+                                            tp_prices
+                                                .iter()
+                                                .zip(tp_close_pcts.iter())
+                                                .map(|(&p, &c)| {
+                                                    (
+                                                        p,
+                                                        effective_tp_r_for_notify(
+                                                            fill_px,
+                                                            sl_from_fill,
+                                                            p,
+                                                            *direction_long,
+                                                        ),
+                                                        c,
+                                                    )
+                                                })
+                                                .collect()
+                                        };
+                                    n.notify_open_filled_p7(
+                                        config.app.sentinel.notify_entry_detailed,
+                                        symbol.as_str(),
+                                        side,
+                                        *direction_long,
+                                        fill_px,
+                                        fill_px,
+                                        fill_sz,
+                                        ct_val,
+                                        *leverage,
+                                        strategy_name.as_str(),
+                                        sl_from_fill,
+                                        &tp_levels_notify,
+                                        elapsed_since_sent_ms(sent_at),
+                                        entry_context,
+                                        "MARKET",
+                                    )
+                                    .await;
+                                }
+                                if let Some(ref rg) = risk_gate {
+                                    rg.add_exposure(fill_sz * fill_px * ct_val);
+                                }
+                                spawn_tp_position_monitor(
+                                    symbol.clone(),
+                                    fill_sz,
+                                    tp_placed_mkt,
+                                    client.clone(),
+                                    tx_result.clone(),
+                                    30,
+                                );
+                                None
+                            }
+                            Err(e) => Some(GatewayResult::Error {
+                                symbol: symbol.clone(),
+                                reason: gateway_reason_buf(&e),
+                            }),
+                        }
+                    }
+                    Ok(None) => Some(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf("place_market_order returned no order_id"),
+                    }),
+                    Err(e) => Some(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf(&e),
+                    }),
+                }
+            }
+            OrderCommand::OpenLimitIOC {
+                symbol,
+                direction_long,
+                contracts,
+                limit_price,
+                sl_pct,
+                tp_ratios,
+                tp_close_pcts,
+                strategy_name,
+                leverage,
+                signal_price,
+                order_link_id,
+                sent_at_ms: _,
+                notional_usdt: _,
+                entry_context,
+            } => {
+                let pos_chk_ioc = client.get_position_for_symbol(symbol.as_str()).await;
+                if let Some(reason) =
+                    veto_reason_if_existing_position_blocks_open(pos_chk_ioc, *direction_long)
+                {
+                    tracing::warn!(
+                        "[SENTINEL_SKIP] {} — open veto: {}",
+                        symbol.as_str(),
+                        reason
+                    );
+                    send_res(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf(&reason),
+                    });
+                    continue;
+                }
+                let mut contracts = *contracts;
+                let lim_px = *limit_price;
+                let (ct_val, min_sz, lot_sz, _, max_mkt_order_qty, _, exch_min_notional) = client
+                    .get_instrument_info_cached(symbol.as_str())
+                    .await
+                    .unwrap_or((1.0, 0.001, 0.001, 0.0, 0.0, 0.0, 5.0));
+                if max_mkt_order_qty > 0.0 {
+                    contracts = contracts.min(max_mkt_order_qty);
+                    contracts = floor_to_step(contracts, lot_sz);
+                    contracts = contracts.max(min_sz);
+                }
+                // Bybit retCode=110094 если qty*price*ct_val < min order value (часто 5 USDT).
+                let min_order_value_usdt = exch_min_notional.max(5.0);
+                if lim_px > 1e-12 && ct_val > 1e-12 && lot_sz > 1e-12 && min_order_value_usdt > 0.0
+                {
+                    let order_nv = contracts * lim_px * ct_val;
+                    if order_nv + 1e-9 < min_order_value_usdt {
+                        let need_qty = min_order_value_usdt / (lim_px * ct_val);
+                        contracts = (need_qty / lot_sz).ceil() * lot_sz;
+                        if lot_sz >= 1.0 {
+                            contracts = contracts.ceil();
+                        }
+                        contracts = contracts.max(min_sz);
+                        if max_mkt_order_qty > 0.0 {
+                            contracts = contracts.min(max_mkt_order_qty);
+                            contracts = floor_to_step(contracts, lot_sz);
+                            contracts = contracts.max(min_sz);
+                        }
+                        tracing::warn!(
+                            target: "strategy",
+                            "[MIN_NOTIONAL_BUMP_IOC] {} contracts adjusted so order≈{:.2} USDT (floor {:.2})",
+                            symbol.as_str(),
+                            contracts * lim_px * ct_val,
+                            min_order_value_usdt
+                        );
+                    }
+                }
+                let close_side = if *direction_long { "Sell" } else { "Buy" };
+                let timeout_secs = (config.app.sentinel.ioc_timeout_ms / 1000).max(1).min(10);
+                if let Some(ref sm) = sequence_manager {
+                    if !sm.is_open_allowed() {
+                        send_res(GatewayResult::Error {
+                            symbol: symbol.clone(),
+                            reason: gateway_reason_buf(&format!(
+                                "ledger_state: {:?} — open blocked",
+                                sm.state()
+                            )),
+                        });
+                        continue;
+                    }
+                }
+                // Регистрируем WS-ожидание ДО размещения ордера — orderLinkId известен заранее.
+                // Private WS при исполнении сигналит в канал → bypass REST polling (~1s → ~50ms).
+                let (ws_ioc_rx, ws_ioc_key) = if let Some(ref w) = ioc_fill_waiters {
+                    let (tx, rx) = tokio::sync::oneshot::channel::<(f64, f64, f64)>();
+                    let key = order_link_id.as_str().to_string();
+                    w.insert(key.clone(), tx);
+                    (Some(rx), Some(key))
+                } else {
+                    (None, None)
+                };
+                let olid_ioc = order_link_id.clone();
+                let dir_long_ioc = *direction_long;
+                let place_result_ioc = place_open_with_margin_backoff(
+                    symbol.as_str(),
+                    contracts,
+                    min_sz,
+                    lot_sz,
+                    order_rtt.as_ref(),
+                    |qty| {
+                        let c = client.clone();
+                        let sym = symbol.clone();
+                        let ol = olid_ioc.clone();
+                        let side = if dir_long_ioc { "Buy" } else { "Sell" };
+                        async move {
+                            c.place_limit_order_ioc(
+                                sym.as_str(),
+                                side,
+                                qty,
+                                lim_px,
+                                Some(ol.as_str()),
+                            )
+                            .await
+                        }
+                    },
+                )
+                .await;
+                match place_result_ioc {
+                    Ok(Some(order_id)) => {
+                        // WS fast-fill path: ждём execution event от приватного WS ≤ 2s.
+                        // Если WS молчит — REST fallback (обрыв WS, slow demo endpoint).
+                        let fill_verify = if let Some(rx_ws) = ws_ioc_rx {
+                            match tokio::time::timeout(std::time::Duration::from_secs(2), rx_ws)
+                                .await
+                            {
+                                Ok(Ok((px, delta, cum))) => {
+                                    tracing::debug!(
+                                        target: "strategy",
+                                        "[IOC_WS_FAST] {} order_id={} px={:.4} delta={:.4} cum={:.4}",
+                                        symbol.as_str(),
+                                        order_id,
+                                        px,
+                                        delta,
+                                        cum
+                                    );
+                                    Ok(("filled".to_string(), px, delta, cum, None::<f64>))
+                                }
+                                _ => {
+                                    // WS не ответил → cleanup + REST
+                                    if let (Some(ref k), Some(ref w)) =
+                                        (&ws_ioc_key, &ioc_fill_waiters)
+                                    {
+                                        w.remove(k.as_str());
+                                    }
+                                    tracing::debug!(
+                                        target: "strategy",
+                                        "[IOC_WS_TIMEOUT_REST] {} → REST fallback",
+                                        symbol.as_str()
+                                    );
+                                    client
+                                        .verify_order_filled_with_timeout(
+                                            symbol.as_str(),
+                                            &order_id,
+                                            timeout_secs,
+                                            Some(&rx_cancel_maker),
+                                            false,
+                                        )
+                                        .await
+                                        .map(|(s, px, sz, fee)| (s, px, sz, sz, fee))
+                                }
+                            }
+                        } else {
+                            client
+                                .verify_order_filled_with_timeout(
+                                    symbol.as_str(),
+                                    &order_id,
+                                    timeout_secs,
+                                    Some(&rx_cancel_maker),
+                                    false,
+                                )
+                                .await
+                                .map(|(s, px, sz, fee)| (s, px, sz, sz, fee))
+                        };
+                        match fill_verify {
+                            Ok((_, fill_px, fill_delta, fill_cum, _)) => {
+                                let fill_sz = fill_delta;
+                                send_res(GatewayResult::Filled {
+                                    symbol: symbol.clone(),
+                                    fill_price: fill_px,
+                                    fill_size_delta: fill_delta,
+                                    fill_size_cum: fill_cum,
+                                    order_id: order_id_buf(&order_id),
+                                });
+                                let skip_predictive_tp = strategy_name.as_str()
+                                    == "PREDICTIVE_FLASH"
+                                    && config.app.predictive_flash.skip_exchange_tp;
+                                let atr = atr_cache
+                                    .as_ref()
+                                    .and_then(|c| {
+                                        c.get_fresh(
+                                            symbol.as_str(),
+                                            config.app.sentinel.atr_max_age_ms,
+                                        )
+                                    })
+                                    .unwrap_or(0.0);
+                                let sl_from_fill = engine::ensure_stop_loss_on_correct_side_atr(
+                                    fill_px,
+                                    *sl_pct,
+                                    *direction_long,
+                                    atr,
+                                    config.app.sentinel.sl_atr_mult,
+                                );
+                                if strategy_name.as_str() == "MOMENTUM_V2" {
+                                    let d_sl_fill_pct =
+                                        (fill_px - sl_from_fill).abs() / fill_px.max(1e-12) * 100.0;
+                                    tracing::info!(
+                                        target: "ev_gate",
+                                        "[EV_GATE_FILL] symbol={} sl_pct_cmd={:.5} d_sl_fill_pct={:.5} d_sl_ev_pct={:.5} ev_snapshot={} atr={:.8} sl_atr_mult={:.2}",
+                                        symbol.as_str(),
+                                        *sl_pct,
+                                        d_sl_fill_pct,
+                                        entry_context.m2_d_sl_ev_pct,
+                                        entry_context.m2_ev_snapshot_valid,
+                                        atr,
+                                        config.app.sentinel.sl_atr_mult,
+                                    );
+                                }
+                                let inst = client.get_instrument_info_cached(symbol.as_str()).await;
+                                let (ct_val, min_sz, qty_step, tick_sz) = inst
+                                    .map(|(ct, min, lot, _, _, tick, _)| {
+                                        let t = if tick > 0.0 { tick } else { 0.01 };
+                                        (ct, min, lot.max(0.001), t)
+                                    })
+                                    .unwrap_or((1.0, 0.001, 0.001, 0.01));
+                                let tp_prices = tp_prices_for_open_fill(
+                                    fill_px,
+                                    *direction_long,
+                                    *sl_pct,
+                                    tp_ratios.as_slice(),
+                                    strategy_name.as_str(),
+                                    atr,
+                                    fill_sz,
+                                    ct_val,
+                                    &config,
+                                );
+                                tracing::info!(
+                                    "[SENTINEL_OPEN] {} {} contracts={:.4} entry={} sl={} (IOC fill)",
+                                    symbol,
+                                    if *direction_long { "long" } else { "short" },
+                                    fill_sz,
+                                    fill_px,
+                                    sl_from_fill
+                                );
+                                // tp_placed: (price, qty) — только успешно выставленные ноги
+                                // для мониторинга исполнений через REST (защита от потери WS-события).
+                                let (tp_placed, ts_res) = if skip_predictive_tp {
+                                    tracing::info!(
+                                        target: "strategy",
+                                        "[PREDICTIVE_DEFER_TP] {} — exchange TP ladder skipped (OBI trail)",
+                                        symbol.as_str()
+                                    );
+                                    let ts = client
+                                        .set_trading_stop(
+                                            symbol.as_str(),
+                                            None,
+                                            Some(sl_from_fill),
+                                            Some(*direction_long),
+                                        )
+                                        .await;
+                                    (Vec::new(), ts)
+                                } else {
+                                    let plan = sentinel_tp_ladder_plan(
+                                        fill_sz,
+                                        tp_prices.as_slice(),
+                                        tp_close_pcts.as_slice(),
+                                        qty_step,
+                                        min_sz,
+                                        tick_sz,
+                                    );
+                                    let tp0 = tp_prices.get(0).copied().unwrap_or(0.0);
+                                    let tp1 = tp_prices.get(1).copied().unwrap_or(0.0);
+                                    let tp2 = tp_prices.get(2).copied().unwrap_or(0.0);
+                                    tracing::info!(
+                                        "[SENTINEL_TP] {} tp0={} tp1={} tp2={}",
+                                        symbol,
+                                        tp0,
+                                        tp1,
+                                        tp2
+                                    );
+                                    // TP-лестница и SL выставляются параллельно.
+                                    let (placed, ts) = tokio::join!(
+                                        place_tps_parallel(
+                                            symbol.as_str(),
+                                            client.clone(),
+                                            plan,
+                                            close_side,
+                                        ),
+                                        client.set_trading_stop(
+                                            symbol.as_str(),
+                                            None,
+                                            Some(sl_from_fill),
+                                            Some(*direction_long),
+                                        )
+                                    );
+                                    (placed, ts)
+                                };
+                                let ts_res = ts_res;
+                                tpsl_after_fill = Some(GatewayResult::TpSlSetResult {
+                                    symbol: symbol.clone(),
+                                    ok: ts_res.is_ok(),
+                                    detail: gateway_reason_buf(
+                                        ts_res.as_ref().err().map(|s| s.as_str()).unwrap_or(""),
+                                    ),
+                                });
+                                match ts_res {
+                                    Ok(()) => tracing::info!(
+                                        "[SENTINEL_SL_OK] {} sl={} (IOC trading-stop)",
+                                        symbol,
+                                        sl_from_fill
+                                    ),
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "[SL_SET_ERR] {} after IOC fill: {}",
+                                            symbol,
+                                            e
+                                        );
+                                        if let Some(ref n) = notifications {
+                                            let _ = n
+                                                .send_warning_dedup(
+                                                    "sl_not_set_after_fill",
+                                                    &format!(
+                                                        "⚠️ SL NOT SET for {} after fill — manual action required",
+                                                        symbol.as_str()
+                                                    ),
+                                                    300,
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                                if let Some(ref n) = notifications {
+                                    let side_str = if *direction_long { "long" } else { "short" };
+                                    let tp_levels_notify: Vec<(f64, f64, f64)> =
+                                        if skip_predictive_tp {
+                                            vec![]
+                                        } else {
+                                            tp_prices
+                                                .iter()
+                                                .zip(tp_close_pcts.iter())
+                                                .map(|(&p, &c)| {
+                                                    (
+                                                        p,
+                                                        effective_tp_r_for_notify(
+                                                            fill_px,
+                                                            sl_from_fill,
+                                                            p,
+                                                            *direction_long,
+                                                        ),
+                                                        c,
+                                                    )
+                                                })
+                                                .collect()
+                                        };
+                                    n.notify_open_filled_p7(
+                                        config.app.sentinel.notify_entry_detailed,
+                                        symbol.as_str(),
+                                        side_str,
+                                        *direction_long,
+                                        *signal_price,
+                                        fill_px,
+                                        fill_sz,
+                                        ct_val,
+                                        *leverage,
+                                        strategy_name.as_str(),
+                                        sl_from_fill,
+                                        &tp_levels_notify,
+                                        elapsed_since_sent_ms(sent_at),
+                                        entry_context,
+                                        "IOC",
+                                    )
+                                    .await;
+                                }
+                                if let Some(ref t) = slippage_tracker {
+                                    t.record(SlippageRecord {
+                                        symbol: symbol.as_str().to_string(),
+                                        strategy: strategy_name.as_str().to_string(),
+                                        signal_price: *signal_price,
+                                        fill_price: fill_px,
+                                        direction_long: *direction_long,
+                                        ts_ms: now_ms,
+                                    });
+                                }
+                                if let Some(ref rg) = risk_gate {
+                                    rg.add_exposure(fill_sz * fill_px * ct_val);
+                                }
+                                // Запускаем фоновый мониторинг TP: если private WS потеряет
+                                // исполнение лимитного TP (обрыв/реконнект), REST-проверка
+                                // каждые 30 с обнаружит уменьшение позиции и пришлёт синтетический
+                                // Filled → стратегия выставит BE SL.
+                                spawn_tp_position_monitor(
+                                    symbol.clone(),
+                                    fill_sz,
+                                    tp_placed,
+                                    client.clone(),
+                                    tx_result.clone(),
+                                    30,
+                                );
+                                None
+                            }
+                            Err(_) => {
+                                let _ = client.cancel_order(symbol.as_str(), &order_id).await;
+                                if let Some(ref t) = slippage_tracker {
+                                    t.record_skip(now_ms);
+                                }
+                                if *direction_long {
+                                    tracing::info!(
+                                        "[SENTINEL_IOC_SKIP] symbol={} direction=LONG ask={} limit={} reason=no_fill",
+                                        symbol, signal_price, limit_price
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        "[SENTINEL_IOC_SKIP] symbol={} direction=SHORT bid={} limit={} reason=no_fill",
+                                        symbol, signal_price, limit_price
+                                    );
+                                }
+                                Some(GatewayResult::Skipped {
+                                    symbol: symbol.clone(),
+                                    reason: skip_reason_buf("ioc_no_fill"),
+                                })
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(ref t) = slippage_tracker {
+                            t.record_skip(now_ms);
+                        }
+                        Some(GatewayResult::Skipped {
+                            symbol: symbol.clone(),
+                            reason: skip_reason_buf("ioc_no_order_id"),
+                        })
+                    }
+                    Err(e) => Some(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf(&e),
+                    }),
+                }
+            }
+            OrderCommand::OpenMaker {
+                symbol,
+                direction_long,
+                contracts,
+                entry_price,
+                sl_price: _,
+                sl_pct,
+                tp_ratios,
+                tp_close_pcts,
+                tp_levels: _tp_levels,
+                strategy_name,
+                leverage,
+                timeout_ms,
+                order_link_id,
+                sent_at_ms: _,
+                notional_usdt: _,
+                entry_context,
+            } => {
+                let pos_chk_mk = client.get_position_for_symbol(symbol.as_str()).await;
+                if let Some(reason) =
+                    veto_reason_if_existing_position_blocks_open(pos_chk_mk, *direction_long)
+                {
+                    tracing::warn!(
+                        "[SENTINEL_SKIP] {} — open veto: {}",
+                        symbol.as_str(),
+                        reason
+                    );
+                    send_res(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf(&reason),
+                    });
+                    continue;
+                }
+                let mut contracts = *contracts;
+                if let Ok((_, min_sz, lot_sz, max_order_qty, _, _, _)) =
+                    client.get_instrument_info_cached(symbol.as_str()).await
+                {
+                    if max_order_qty > 0.0 {
+                        contracts = contracts.min(max_order_qty);
+                        contracts = (contracts / lot_sz).floor() * lot_sz;
+                        contracts = contracts.max(min_sz);
+                    }
+                }
+                let (_, min_sz, lot_sz, _, _, _, _) = client
+                    .get_instrument_info_cached(symbol.as_str())
+                    .await
+                    .unwrap_or((1.0, 0.001, 0.001, 0.0, 0.0, 0.0, 0.0));
+                // TP/SL reduce-only: opposite side (Bybit 110017 if same side)
+                let close_side = if *direction_long { "Sell" } else { "Buy" };
+                if let Some(ref sm) = sequence_manager {
+                    if !sm.is_open_allowed() {
+                        send_res(GatewayResult::Error {
+                            symbol: symbol.clone(),
+                            reason: gateway_reason_buf(&format!(
+                                "ledger_state: {:?} — open blocked",
+                                sm.state()
+                            )),
+                        });
+                        continue;
+                    }
+                }
+                let olid_mk = order_link_id.clone();
+                let ent_px = *entry_price;
+                let dir_long_mk = *direction_long;
+                let place_result_maker = place_open_with_margin_backoff(
+                    symbol.as_str(),
+                    contracts,
+                    min_sz,
+                    lot_sz,
+                    order_rtt.as_ref(),
+                    |qty| {
+                        let c = client.clone();
+                        let sym = symbol.clone();
+                        let ol = olid_mk.clone();
+                        let side = if dir_long_mk { "Buy" } else { "Sell" };
+                        async move {
+                            c.place_limit_order(sym.as_str(), side, qty, ent_px, Some(ol.as_str()))
+                                .await
+                        }
+                    },
+                )
+                .await;
+                match place_result_maker {
+                    Ok(Some(order_id)) => {
+                        if let Some(ref shadow) = shadow_ledger {
+                            shadow.register_pending(
+                                &order_id,
+                                open_notional,
+                                now_ms,
+                                symbol.as_str(),
+                            );
+                        }
+                        let verify_timeout_secs = (*timeout_ms / 1000).max(1).min(120);
+                        let deadline = Instant::now() + Duration::from_secs(verify_timeout_secs);
+                        let mut fill_result: Option<(f64, f64, Option<f64>)> = None;
+                        let mut cancelled_by_strategy = false;
+                        let rest_poll_maker =
+                            !(config.gateway_use_ws_as_primary && config.gateway_use_ws_maker_fill);
+                        'maker_wait: while Instant::now() < deadline {
+                            if config.gateway_use_ws_maker_fill {
+                                if let Some(ref rx_m) = rx_maker_fill {
+                                    while let Ok(ev) = rx_m.try_recv() {
+                                        if ev.symbol.as_str() != symbol.as_str() {
+                                            continue;
+                                        }
+                                        let link_ok = ev
+                                            .order_link_id
+                                            .as_ref()
+                                            .map(|l| l.as_str() == order_link_id.as_str())
+                                            .unwrap_or(false);
+                                        if ev.order_id.as_str() == order_id.as_str() || link_ok {
+                                            tracing::info!(
+                                                "[WS_MAKER_FILL] {} order_id={} price={:.6} qty={:.6} (cum)",
+                                                symbol.as_str(),
+                                                order_id,
+                                                ev.fill_price,
+                                                ev.cum_qty
+                                            );
+                                            fill_result = Some((ev.fill_price, ev.cum_qty, None));
+                                            break 'maker_wait;
+                                        }
+                                    }
+                                }
+                            }
+                            if rest_poll_maker {
+                                if let Ok((state, fill_px_opt, fill_sz, fee)) =
+                                    client.fetch_order(symbol.as_str(), &order_id).await
+                                {
+                                    if state == "filled" || state == "partially_filled" {
+                                        let fill_px = fill_px_opt.unwrap_or(*entry_price);
+                                        fill_result = Some((fill_px, fill_sz, fee));
+                                        if state == "partially_filled" {
+                                            let _ = client
+                                                .cancel_order(symbol.as_str(), &order_id)
+                                                .await;
+                                        }
+                                        break;
+                                    }
+                                    if state == "canceled" {
+                                        if let Some(ref shadow) = shadow_ledger {
+                                            shadow.remove_pending(&order_id);
+                                        }
+                                        send_res(GatewayResult::Cancelled {
+                                            symbol: symbol.clone(),
+                                            order_id: order_id_buf(&order_id),
+                                        });
+                                        cancelled_by_strategy = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if rx_cancel_maker.try_recv().ok().as_ref().map(|s| s.as_str())
+                                == Some(symbol.as_str())
+                            {
+                                if let Some(ref shadow) = shadow_ledger {
+                                    shadow.remove_pending(&order_id);
+                                }
+                                let _ = client.cancel_order(symbol.as_str(), &order_id).await;
+                                send_res(GatewayResult::Cancelled {
+                                    symbol: symbol.clone(),
+                                    order_id: order_id_buf(&order_id),
+                                });
+                                cancelled_by_strategy = true;
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        let result = if let Some((fill_px, fill_sz, _fee)) = fill_result {
+                            if let Some(ref shadow) = shadow_ledger {
+                                shadow.remove_pending(&order_id);
+                            }
+                            send_res(GatewayResult::Filled {
+                                symbol: symbol.clone(),
+                                fill_price: fill_px,
+                                fill_size_delta: fill_sz,
+                                fill_size_cum: fill_sz,
+                                order_id: order_id_buf(&order_id),
+                            });
+                            {
+                                let skip_predictive_tp = strategy_name.as_str()
+                                    == "PREDICTIVE_FLASH"
+                                    && config.app.predictive_flash.skip_exchange_tp;
+                                // TP и SL считаем от fill_px, а не от entry_price/gap_center (особенно для Absorption SHORT)
+                                let atr = atr_cache
+                                    .as_ref()
+                                    .and_then(|c| {
+                                        c.get_fresh(
+                                            symbol.as_str(),
+                                            config.app.sentinel.atr_max_age_ms,
+                                        )
+                                    })
+                                    .unwrap_or(0.0);
+                                let sl_from_fill = engine::ensure_stop_loss_on_correct_side_atr(
+                                    fill_px,
+                                    *sl_pct,
+                                    *direction_long,
+                                    atr,
+                                    config.app.sentinel.sl_atr_mult,
+                                );
+                                let inst = client.get_instrument_info_cached(symbol.as_str()).await;
+                                let (ct_val, min_sz, qty_step, tick_sz) = inst
+                                    .map(|(ct, min, lot, _, _, tick, _)| {
+                                        let t = if tick > 0.0 { tick } else { 0.01 };
+                                        (ct, min, lot.max(0.001), t)
+                                    })
+                                    .unwrap_or((1.0, 0.001, 0.001, 0.01));
+                                let tp_prices = tp_prices_for_open_fill(
+                                    fill_px,
+                                    *direction_long,
+                                    *sl_pct,
+                                    tp_ratios.as_slice(),
+                                    strategy_name.as_str(),
+                                    atr,
+                                    fill_sz,
+                                    ct_val,
+                                    &config,
+                                );
+                                if skip_predictive_tp {
+                                    tracing::info!(
+                                        target: "strategy",
+                                        "[PREDICTIVE_DEFER_TP] {} — exchange TP ladder skipped (OBI trail)",
+                                        symbol.as_str()
+                                    );
+                                } else {
+                                    let plan = sentinel_tp_ladder_plan(
+                                        fill_sz,
+                                        tp_prices.as_slice(),
+                                        tp_close_pcts.as_slice(),
+                                        qty_step,
+                                        min_sz,
+                                        tick_sz,
+                                    );
+                                    for (price, qty, leg) in plan {
+                                        let tag = leg
+                                            .map(|i| format!("tp{}", i))
+                                            .unwrap_or_else(|| "MERGED".to_string());
+                                        match client
+                                            .place_limit_order_reduce_only(
+                                                symbol.as_str(),
+                                                close_side,
+                                                qty,
+                                                price,
+                                            )
+                                            .await
+                                        {
+                                            Ok(oid) => {
+                                                tracing::info!(
+                                                "[SENTINEL_TP_OK] {} {}={} qty={} order_id={:?}",
+                                                symbol, tag, price, qty, oid
+                                            )
+                                            }
+                                            Err(e) => tracing::warn!(
+                                                "[SENTINEL_TP_ERR] {} {}={} qty={} error: {}",
+                                                symbol,
+                                                tag,
+                                                price,
+                                                qty,
+                                                e
+                                            ),
+                                        }
+                                    }
+                                    let tp0 = tp_prices.get(0).copied().unwrap_or(0.0);
+                                    let tp1 = tp_prices.get(1).copied().unwrap_or(0.0);
+                                    let tp2 = tp_prices.get(2).copied().unwrap_or(0.0);
+                                    tracing::info!(
+                                        "[SENTINEL_TP] {} tp0={} tp1={} tp2={}",
+                                        symbol,
+                                        tp0,
+                                        tp1,
+                                        tp2
+                                    );
+                                }
+                                tracing::info!(
+                                    "[SENTINEL_OPEN] {} {} contracts={:.4} entry={} sl={} (from fill)",
+                                    symbol,
+                                    if *direction_long { "long" } else { "short" },
+                                    fill_sz,
+                                    fill_px,
+                                    sl_from_fill
+                                );
+                                let ts_res = client
+                                    .set_trading_stop(
+                                        symbol.as_str(),
+                                        None,
+                                        Some(sl_from_fill),
+                                        Some(*direction_long),
+                                    )
+                                    .await;
+                                tpsl_after_fill = Some(GatewayResult::TpSlSetResult {
+                                    symbol: symbol.clone(),
+                                    ok: ts_res.is_ok(),
+                                    detail: gateway_reason_buf(
+                                        ts_res.as_ref().err().map(|s| s.as_str()).unwrap_or(""),
+                                    ),
+                                });
+                                match ts_res {
+                                    Ok(()) => tracing::info!(
+                                        "[SENTINEL_SL_OK] {} sl={} (maker trading-stop)",
+                                        symbol,
+                                        sl_from_fill
+                                    ),
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "[SL_SET_ERR] {} after maker fill: {}",
+                                            symbol,
+                                            e
+                                        );
+                                        if let Some(ref n) = notifications {
+                                            let _ = n
+                                                .send_warning_dedup(
+                                                    "sl_not_set_after_fill",
+                                                    &format!(
+                                                        "⚠️ SL NOT SET for {} after fill — manual action required",
+                                                        symbol.as_str()
+                                                    ),
+                                                    300,
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                                if let Some(ref n) = notifications {
+                                    let side = if *direction_long { "long" } else { "short" };
+                                    let tp_levels_notify: Vec<(f64, f64, f64)> =
+                                        if skip_predictive_tp {
+                                            vec![]
+                                        } else {
+                                            tp_prices
+                                                .iter()
+                                                .zip(tp_close_pcts.iter())
+                                                .map(|(&p, &c)| {
+                                                    (
+                                                        p,
+                                                        effective_tp_r_for_notify(
+                                                            fill_px,
+                                                            sl_from_fill,
+                                                            p,
+                                                            *direction_long,
+                                                        ),
+                                                        c,
+                                                    )
+                                                })
+                                                .collect()
+                                        };
+                                    n.notify_open_filled_p7(
+                                        config.app.sentinel.notify_entry_detailed,
+                                        symbol.as_str(),
+                                        side,
+                                        *direction_long,
+                                        *entry_price,
+                                        fill_px,
+                                        fill_sz,
+                                        ct_val,
+                                        *leverage,
+                                        strategy_name.as_str(),
+                                        sl_from_fill,
+                                        &tp_levels_notify,
+                                        elapsed_since_sent_ms(sent_at),
+                                        entry_context,
+                                        "MAKER",
+                                    )
+                                    .await;
+                                }
+                                if let Some(ref rg) = risk_gate {
+                                    rg.add_exposure(fill_sz * fill_px * ct_val);
+                                }
+                            }
+                            None
+                        } else if !cancelled_by_strategy {
+                            if let Some(ref shadow) = shadow_ledger {
+                                shadow.remove_pending(&order_id);
+                            }
+                            let _ = client.cancel_order(symbol.as_str(), &order_id).await;
+                            Some(GatewayResult::Skipped {
+                                symbol: symbol.clone(),
+                                reason: skip_reason_buf("maker timeout or cancelled"),
+                            })
+                        } else {
+                            None
+                        };
+                        result
+                    }
+                    Ok(None) => Some(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf("place_limit_order returned no order_id"),
+                    }),
+                    Err(e) => Some(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf(&e),
+                    }),
+                }
+            }
+            OrderCommand::CloseMarket {
+                symbol,
+                direction_long,
+                contracts,
+                entry_price,
+                reason,
+                strategy_name,
+                order_link_id,
+                sent_at_ms: _,
+                exit_audit,
+            } => {
+                // P1-3: после market close проверяем остаток позиции (partial fill / отмена) — иначе не шлём PositionClosed.
+                let (_, min_sz, _, _, _, _, _) = client
+                    .get_instrument_info_cached(symbol.as_str())
+                    .await
+                    .unwrap_or((1.0, 0.001, 0.001, 0.0, 0.0, 0.0, 0.0));
+                let verify_ms = config.app.sentinel.close_verify_timeout_ms;
+                let max_retries = config.app.sentinel.close_max_retries.max(1);
+                let verify_secs = (verify_ms / 1000).max(1).min(10);
+                let mut fill_px: f64 = 0.0;
+                let mut fill_sz: f64 = 0.0;
+                let mut last_order_id: Option<String> = None;
+                let mut verified = false;
+                // Была ли на бирже позиция > min_sz (реальный вызов close_position_order).
+                let mut saw_exchange_open_position = false;
+
+                for attempt in 1..=max_retries {
+                    let pos = client.get_position_for_symbol(symbol.as_str()).await;
+                    match pos {
+                        Ok(None) => {
+                            tracing::info!(
+                                "[CLOSE_VERIFIED] symbol={} fully closed (no position) attempt {}",
+                                symbol.as_str(),
+                                attempt
+                            );
+                            verified = true;
+                            break;
+                        }
+                        Ok(Some((_, sz, _))) if sz <= min_sz => {
+                            tracing::info!(
+                                "[CLOSE_VERIFIED] symbol={} sz={:.6} <= min_sz attempt {}",
+                                symbol.as_str(),
+                                sz,
+                                attempt
+                            );
+                            verified = true;
+                            break;
+                        }
+                        Ok(Some((side, sz, mgn))) => {
+                            saw_exchange_open_position = true;
+                            let close_link = if attempt == 1 {
+                                Some(order_link_id.as_str())
+                            } else {
+                                None
+                            };
+                            if attempt > 1 {
+                                tracing::warn!(
+                                    "[PARTIAL_CLOSE_RETRY] symbol={} remaining={:.6} attempt={}/{}",
+                                    symbol.as_str(),
+                                    sz,
+                                    attempt,
+                                    max_retries
+                                );
+                            }
+                            let t1_close = gateway_wall_ms();
+                            match client
+                                .close_position_order(
+                                    symbol.as_str(),
+                                    &side,
+                                    sz,
+                                    Some(mgn.as_str()),
+                                    close_link,
+                                )
+                                .await
+                            {
+                                Ok(Some(oid)) => {
+                                    if let Some(ref rt) = order_rtt {
+                                        if !oid.is_empty() {
+                                            rt.record_sent(oid.as_str(), t1_close);
+                                        }
+                                    }
+                                    last_order_id = Some(oid.clone());
+                                    if let Ok((_, px, q, _)) = client
+                                        .verify_order_filled_with_timeout(
+                                            symbol.as_str(),
+                                            &oid,
+                                            verify_secs,
+                                            None,
+                                            true,
+                                        )
+                                        .await
+                                    {
+                                        if q > 0.0 {
+                                            fill_px = px;
+                                            fill_sz = q;
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "[CLOSE_RETRY] attempt={} symbol={} err={}",
+                                        attempt,
+                                        symbol.as_str(),
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                "[CLOSE_VERIFY_ERROR] symbol={} get_position failed: {}",
+                                symbol.as_str(),
+                                e
+                            );
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(verify_ms)).await;
+                }
+
+                if !verified {
+                    match client.get_position_for_symbol(symbol.as_str()).await {
+                        Ok(None) => verified = true,
+                        Ok(Some((_, sz, _))) if sz <= min_sz => verified = true,
+                        Ok(Some((_, rem, _))) => {
+                            tracing::error!(
+                                "[CLOSE_NOT_VERIFIED] symbol={} position may still be open remaining={:.6}",
+                                symbol.as_str(),
+                                rem
+                            );
+                        }
+                        Err(e) => tracing::error!(
+                            "[CLOSE_NOT_VERIFIED] symbol={} final get_position failed: {}",
+                            symbol.as_str(),
+                            e
+                        ),
+                    }
+                }
+
+                if !verified {
+                    if let Some(ref n) = notifications {
+                        n.send_warning_dedup(
+                            "close_unverified",
+                            &format!(
+                                "🚨 CLOSE UNVERIFIED: {} — manual check required (Reconciler)",
+                                symbol.as_str()
+                            ),
+                            60,
+                        )
+                        .await;
+                    }
+                    send_res(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf("close_unverified"),
+                    });
+                    None
+                } else if !saw_exchange_open_position && last_order_id.is_none() && fill_sz <= 1e-12
+                {
+                    // Биржа уже пуста до любого close_order: не шлём синтетический Filled/PositionClosed
+                    // (иначе Telegram «CLOSED» с estimated и фиктивным PnL при рассинхроне).
+                    tracing::info!(
+                        "[CLOSE_ALREADY_FLAT] symbol={} reason={} — exchange had no position; clearing accounting only",
+                        symbol.as_str(),
+                        reason.as_str()
+                    );
+                    let ct_val = client
+                        .get_instrument_info_cached(symbol.as_str())
+                        .await
+                        .ok()
+                        .map(|(ct, _, _, _, _, _, _)| ct)
+                        .unwrap_or(1.0);
+                    let notional_reconcile = *contracts * entry_price.max(1e-12) * ct_val;
+                    if let Some(ref shadow) = shadow_ledger {
+                        if notional_reconcile > 0.0 {
+                            shadow.release(notional_reconcile);
+                            tracing::debug!(
+                                "[SHADOW_LEDGER] close_already_flat {} release notional={:.2}",
+                                symbol.as_str(),
+                                notional_reconcile
+                            );
+                        }
+                    }
+                    if let Some(ref rg) = risk_gate {
+                        if notional_reconcile > 0.0 {
+                            rg.subtract_exposure(notional_reconcile);
+                            tracing::info!(
+                                target: "strategy",
+                                "[EXPOSURE] close_already_flat {} subtract notional={:.2}",
+                                symbol.as_str(),
+                                notional_reconcile
+                            );
+                        }
+                    }
+                    // TIME_EXIT vs уже закрытая TP/SL — штатная гонка. TG: не дублируем — Strategy шлёт
+                    // нормальный CLOSE через `close_already_flat` + `NotifyExitRequest` (в т.ч. pending-only).
+                    send_res(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf("close_already_flat"),
+                    });
+                    None
+                } else {
+                    if let Err(e) = client.cancel_all_orders(symbol.as_str()).await {
+                        tracing::warn!(
+                            "[SENTINEL_CLEANUP] {} cancel_all_orders failed after close: {}",
+                            symbol,
+                            e
+                        );
+                    } else {
+                        tracing::info!(
+                            "[SENTINEL_CLEANUP] {} all orders cancelled after {}",
+                            symbol,
+                            reason
+                        );
+                    }
+                    match client
+                        .clear_trading_stop_tp_sl(symbol.as_str(), Some(*direction_long))
+                        .await
+                    {
+                        Ok(()) => tracing::info!(
+                            "[SENTINEL_CLEANUP] {} trading-stop TP/SL cleared (Bybit stopLoss/takeProfit=0)",
+                            symbol.as_str()
+                        ),
+                        Err(e) => tracing::warn!(
+                            "[SENTINEL_CLEANUP] {} clear_trading_stop_tp_sl: {} — проверьте висящие TP/SL на бирже",
+                            symbol.as_str(),
+                            e
+                        ),
+                    }
+                    // Синтетический `close_*` в Filled, чтобы Strategy не вычитала экспозицию здесь:
+                    // вычитание только в `PositionClosed` с тем же `notional_closed` (см. subtract_exposure ниже).
+                    // Реальный `last_order_id` по-прежнему для get_recent_closed_pnl.
+                    let (use_px, use_sz, oid_buf) = if fill_sz > 1e-12 {
+                        (fill_px, fill_sz, close_fill_order_id(reason.as_str()))
+                    } else {
+                        (0.0, *contracts, close_fill_order_id(reason.as_str()))
+                    };
+                    tracing::info!(
+                        "[SENTINEL_CLOSE] {} reason={} contracts={:.4} fill_sz={:.4}",
+                        symbol,
+                        reason,
+                        contracts,
+                        use_sz
+                    );
+                    let ct_val = client
+                        .get_instrument_info_cached(symbol.as_str())
+                        .await
+                        .ok()
+                        .map(|(ct, _, _, _, _, _, _)| ct)
+                        .unwrap_or(1.0);
+                    // Цена выхода для нотиона/маржи: при отсутствии fill — entry (иначе notional=0 и shadow не release).
+                    let px_exit = if use_px > 1e-12 { use_px } else { *entry_price };
+                    let notional_closed = use_sz * px_exit.max(1e-12) * ct_val;
+                    let raw_pnl_gross = if *entry_price * use_sz * ct_val <= 0.0 || use_px <= 1e-12
+                    {
+                        None
+                    } else if *direction_long {
+                        Some((use_px - *entry_price) * use_sz * ct_val)
+                    } else {
+                        Some((*entry_price - use_px) * use_sz * ct_val)
+                    };
+                    // Bybit /v5/position/closed-pnl returns closedPnl = NET (after fees). Prefer over local gross.
+                    let pnl_usd = if fill_sz > 1e-12 {
+                        match client
+                            .get_recent_closed_pnl(symbol.as_str(), last_order_id.as_deref())
+                            .await
+                        {
+                            Ok(Some((net_pnl, _))) => {
+                                tracing::debug!(
+                                    "[PNL_NET] {} closedPnl={:.2} (Bybit NET after fees)",
+                                    symbol.as_str(),
+                                    net_pnl
+                                );
+                                Some(net_pnl)
+                            }
+                            _ => {
+                                if raw_pnl_gross.is_some() {
+                                    tracing::debug!(
+                                        "[PNL_FALLBACK] {} using gross (closedPnl not yet available)",
+                                        symbol.as_str()
+                                    );
+                                }
+                                raw_pnl_gross
+                            }
+                        }
+                    } else {
+                        raw_pnl_gross
+                    };
+                    if let Some(ref shadow) = shadow_ledger {
+                        if notional_closed > 0.0 {
+                            shadow.release(notional_closed);
+                            tracing::debug!(
+                                "[SHADOW_LEDGER] PositionClosed {} release notional={:.2}",
+                                symbol.as_str(),
+                                notional_closed
+                            );
+                        }
+                    }
+                    // Экспозиция: add = `add_exposure(fill_sz * fill_px * ct_val)` на Open Filled; subtract здесь
+                    // при CloseMarket (тот же notional_closed, что shadow release). TP/SL reduce-only — в Strategy.
+                    if let Some(ref rg) = risk_gate {
+                        if notional_closed > 0.0 {
+                            rg.subtract_exposure(notional_closed);
+                            tracing::info!(
+                                target: "strategy",
+                                "[EXPOSURE] PositionClosed {} subtract notional={:.2} (pairs open add_exposure)",
+                                symbol.as_str(),
+                                notional_closed
+                            );
+                        }
+                    }
+                    send_res(GatewayResult::Filled {
+                        symbol: symbol.clone(),
+                        fill_price: use_px,
+                        fill_size_delta: use_sz,
+                        fill_size_cum: use_sz,
+                        order_id: oid_buf,
+                    });
+                    send_res(GatewayResult::PositionClosed {
+                        symbol: symbol.clone(),
+                        pnl_usd,
+                        notional_usd: notional_closed,
+                        exit_reason: exit_reason_buf(reason.as_str()),
+                        close_fill_price: use_px,
+                        close_fill_size: use_sz,
+                        direction_long: *direction_long,
+                        strategy_name: strategy_name.clone(),
+                        entry_price: *entry_price,
+                        exit_audit: exit_audit.clone(),
+                    });
+                    None
+                }
+            }
+            OrderCommand::CancelOrder {
+                symbol,
+                order_id,
+                sent_at_ms: _,
+            } => match client
+                .cancel_order(symbol.as_str(), order_id.as_str())
+                .await
+            {
+                Ok(()) => Some(GatewayResult::Cancelled {
+                    symbol: symbol.clone(),
+                    order_id: order_id.clone(),
+                }),
+                Err(e) => Some(GatewayResult::Error {
+                    symbol: symbol.clone(),
+                    reason: gateway_reason_buf(&e),
+                }),
+            },
+            OrderCommand::UpdateSl {
+                symbol,
+                direction_long,
+                contracts_remaining: _,
+                entry_price,
+                new_sl_price,
+                sent_at_ms: _,
+                peak_price_debug,
+            } => {
+                match client.cancel_stop_loss_orders_only(symbol.as_str()).await {
+                    Ok(()) => tracing::debug!("[SENTINEL_SL] cancel_stop_only OK for {}", symbol),
+                    Err(e) => {
+                        tracing::warn!("[SENTINEL_SL] cancel_stop_only error {}: {:?}", symbol, e)
+                    }
+                }
+                let sl_pct_fallback = config
+                    .app
+                    .sentinel
+                    .absorption_sl_pct
+                    .max(config.app.sentinel.vacuum_sl_pct)
+                    .max(0.1);
+                tracing::warn!(
+                    target: "strategy",
+                    "[SL_DEBUG] symbol={} entry={:.6} direction={} sl_in={:.6} peak_price={:.6}",
+                    symbol.as_str(),
+                    *entry_price,
+                    if *direction_long { "LONG" } else { "SHORT" },
+                    *new_sl_price,
+                    *peak_price_debug
+                );
+                let sl_from_update = engine::update_trading_stop_sl_price(
+                    *entry_price,
+                    *new_sl_price,
+                    sl_pct_fallback,
+                    *direction_long,
+                );
+                let ts_res = client
+                    .set_trading_stop(
+                        symbol.as_str(),
+                        None,
+                        Some(sl_from_update),
+                        Some(*direction_long),
+                    )
+                    .await;
+                let (ok, detail) = match &ts_res {
+                    Ok(()) => {
+                        tracing::info!(
+                            "[SENTINEL_SL_OK] {} new_sl={:.4} (UpdateSl BE trading-stop)",
+                            symbol,
+                            sl_from_update
+                        );
+                        (true, gateway_reason_buf(""))
+                    }
+                    Err(e) => {
+                        let es = e.to_string();
+                        if bybit_err_is_zero_position_race(&es) {
+                            tracing::info!(
+                                "[SENTINEL_SL_SKIP] {} UpdateSl ignored — zero position (TP/SL closed before SL update; race)",
+                                symbol
+                            );
+                            (true, gateway_reason_buf("zero_position_race"))
+                        } else {
+                            tracing::error!("[SENTINEL_SL_ERR] {} {:?}", symbol, e);
+                            (false, gateway_reason_buf(&e))
+                        }
+                    }
+                };
+                Some(GatewayResult::TpSlSetResult {
+                    symbol: symbol.clone(),
+                    ok,
+                    detail,
+                })
+            }
+            OrderCommand::SmartExitCancelTpLimits {
+                symbol,
+                sent_at_ms: _,
+            } => match client
+                .cancel_reduce_only_limit_orders(symbol.as_str())
+                .await
+            {
+                Ok(n) => Some(GatewayResult::SmartExitTpCancelled {
+                    symbol: symbol.clone(),
+                    cancelled: n,
+                }),
+                Err(e) => Some(GatewayResult::Error {
+                    symbol: symbol.clone(),
+                    reason: gateway_reason_buf(&e),
+                }),
+            },
+            OrderCommand::SmartExitChasePlace {
+                symbol,
+                direction_long,
+                contracts,
+                limit_price,
+                order_link_id,
+                sent_at_ms: _,
+            } => {
+                let side = if *direction_long { "Sell" } else { "Buy" };
+                let link = if order_link_id.is_empty() {
+                    None
+                } else {
+                    Some(order_link_id.as_str())
+                };
+                match client
+                    .place_chase_exit_limit(symbol.as_str(), side, *contracts, *limit_price, link)
+                    .await
+                {
+                    Ok(Some(oid)) => Some(GatewayResult::SmartExitChasePlaced {
+                        symbol: symbol.clone(),
+                        order_id: order_id_buf(&oid),
+                    }),
+                    Ok(None) => Some(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf("chase_place: no order id"),
+                    }),
+                    Err(e) => Some(GatewayResult::Error {
+                        symbol: symbol.clone(),
+                        reason: gateway_reason_buf(&e),
+                    }),
+                }
+            }
+            OrderCommand::SmartExitChaseAmend {
+                symbol,
+                order_id,
+                new_price,
+                sent_at_ms: _,
+            } => match client
+                .amend_order(symbol.as_str(), order_id.as_str(), *new_price)
+                .await
+            {
+                Ok(()) => Some(GatewayResult::SmartExitChaseAmendOk {
+                    symbol: symbol.clone(),
+                    order_id: order_id.clone(),
+                    applied_price: *new_price,
+                }),
+                Err(e) => {
+                    let es = e.to_string();
+                    let low = es.to_lowercase();
+                    let likely_gone = low.contains("not found")
+                        || low.contains("order does not exist")
+                        || low.contains("110001")
+                        || low.contains("too late to replace");
+                    if likely_gone {
+                        tracing::info!(
+                            target: "strategy",
+                            "[SMART_EXIT] amend {} order_id={} — ордер уже не в книге (часто полный/частичный fill до WS): {}",
+                            symbol.as_str(),
+                            order_id.as_str(),
+                            es
+                        );
+                    } else {
+                        tracing::warn!(
+                            "[SMART_EXIT] amend {} order_id={} price={}: {}",
+                            symbol.as_str(),
+                            order_id.as_str(),
+                            new_price,
+                            es
+                        );
+                    }
+                    Some(GatewayResult::SmartExitChaseAmendFailed {
+                        symbol: symbol.clone(),
+                        order_id: order_id.clone(),
+                        reason: gateway_reason_buf(&es),
+                    })
+                }
+            },
+        };
+        if open_notional > 0.0 {
+            if let Some(ref shadow) = shadow_ledger {
+                match &result {
+                    Some(GatewayResult::Filled { .. }) => shadow.confirm_fill(open_notional),
+                    Some(GatewayResult::Error { .. })
+                    | Some(GatewayResult::Cancelled { .. })
+                    | Some(GatewayResult::Skipped { .. }) => shadow.release(open_notional),
+                    Some(GatewayResult::TpSlSetResult { .. })
+                    | None
+                    | Some(GatewayResult::PositionClosed { .. })
+                    | Some(GatewayResult::SmartExitTpCancelled { .. })
+                    | Some(GatewayResult::SmartExitChasePlaced { .. })
+                    | Some(GatewayResult::SmartExitChaseAmendOk { .. })
+                    | Some(GatewayResult::SmartExitChaseAmendFailed { .. }) => {}
+                }
+            }
+        }
+        if let Some(r) = result {
+            send_res(r);
+        }
+        if let Some(t) = tpsl_after_fill {
+            send_res(t);
+        }
+        if let Some(ref rg) = risk_gate {
+            if rg.is_backpressure_reduce_only()
+                && rx.len() < crate::risk_gate::BACKPRESSURE_CLEAR_THRESHOLD
+            {
+                rg.set_backpressure_reduce_only(false);
+            }
+        }
+    }
+}
+
+/// Фоновый мониторинг TP-исполнений через REST позиций.
+/// Запускается после входа в сделку. Каждые `interval_secs` секунд сверяет фактический
+/// размер позиции на бирже с ожидаемым. Если позиция уменьшилась — значит, WS пропустил
+/// исполнение TP; отправляем синтетический `GatewayResult::Filled` в стратегию, чтобы
+/// она выставила BE SL и обновила состояние TP-ноги.
+///
+/// Дублирование безопасно: `strategy_thread` защищён `is_fill_for_done_tp()` — повторное
+/// вычитание контрактов блокируется, `be_sl_sent` предотвращает двойной BE SL.
+pub(crate) fn spawn_tp_position_monitor(
+    symbol: SymbolBuf,
+    fill_sz: f64,
+    tp_info: Vec<(f64, f64)>, // (tp_price, tp_qty) — по leg-индексу
+    client: Arc<dyn ExchangeClient + Send + Sync>,
+    tx_result: flume::Sender<GatewayResult>,
+    interval_secs: u64,
+) {
+    if tp_info.is_empty() || fill_sz <= 0.0 {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut remaining = fill_sz;
+        let mut tp_done_local = vec![false; tp_info.len()];
+        // Максимум 4 часа мониторинга
+        let max_iter = (4 * 3600 / interval_secs.max(1)) as usize;
+
+        for _ in 0..max_iter {
+            tokio::time::sleep(tokio::time::Duration::from_secs(interval_secs)).await;
+
+            let actual = match client.get_position_for_symbol(symbol.as_str()).await {
+                Ok(Some((_, sz, _))) => sz,
+                Ok(None) => {
+                    // Позиция закрыта — мониторинг больше не нужен
+                    break;
+                }
+                Err(e) => {
+                    tracing::debug!("[TP_MONITOR_REST_ERR] {} {}", symbol.as_str(), e);
+                    continue;
+                }
+            };
+
+            if actual < 1e-6 {
+                break;
+            }
+
+            for (i, &(tp_price, tp_qty)) in tp_info.iter().enumerate() {
+                if tp_done_local[i] || tp_qty <= 0.0 {
+                    continue;
+                }
+                // Позиция уменьшилась примерно на tp_qty → эта нога исполнилась
+                let expected_after = remaining - tp_qty;
+                let delta_from_expected = (actual - expected_after).abs();
+                // Допуск: 20% от размера TP-ноги
+                let tol = tp_qty * 0.20;
+                if actual < remaining - tp_qty * 0.50 && delta_from_expected < tol {
+                    tp_done_local[i] = true;
+                    remaining -= tp_qty;
+
+                    tracing::warn!(
+                        target: "alerts",
+                        "[TP_FILL_RECOVERED] {} leg={} tp_px={:.4} tp_qty={:.4} \
+                         actual_pos={:.4} expected_after={:.4} — WS пропустил исполнение, \
+                         отправляем синтетический Filled",
+                        symbol.as_str(),
+                        i,
+                        tp_price,
+                        tp_qty,
+                        actual,
+                        expected_after
+                    );
+
+                    let synth_id = format!("tp{}_recov", i);
+                    let res = GatewayResult::Filled {
+                        symbol: symbol.clone(),
+                        fill_price: tp_price,
+                        fill_size_delta: tp_qty,
+                        fill_size_cum: tp_qty,
+                        order_id: order_id_buf(&synth_id),
+                    };
+                    match tx_result.try_send(res) {
+                        Ok(()) => {}
+                        Err(_) => {
+                            tracing::error!(
+                                target: "alerts",
+                                "[TP_RECOVERY_DROP] {} канал заполнен, восстановление leg={} потеряно",
+                                symbol.as_str(),
+                                i
+                            );
+                        }
+                    }
+                    // Проверяем только одну ногу за интервал, чтобы не пропустить промежуточные
+                    break;
+                }
+            }
+
+            if tp_done_local.iter().all(|&d| d) {
+                break;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod sentinel_tp_ladder_tests {
+    use super::{round_price_to_tick, sentinel_tp_ladder_plan};
+
+    #[test]
+    fn merge_when_early_legs_below_min() {
+        let p = vec![2060.0, 2063.0, 2065.0];
+        let c = vec![0.34, 0.33, 0.33];
+        let plan = sentinel_tp_ladder_plan(0.01, &p, &c, 0.01, 0.01, 0.01);
+        assert_eq!(plan.len(), 1, "expected single merged TP");
+        assert!(plan[0].2.is_none());
+        assert!((plan[0].1 - 0.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn three_legs_when_each_slice_meets_min() {
+        let p = vec![100.0, 101.0, 102.0];
+        let c = vec![0.34, 0.33, 0.33];
+        let plan = sentinel_tp_ladder_plan(0.3, &p, &c, 0.01, 0.01, 0.01);
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].2, Some(0));
+        assert_eq!(plan[1].2, Some(1));
+        assert_eq!(plan[2].2, Some(2));
+    }
+
+    #[test]
+    fn round_price_to_tick_basic() {
+        assert!((round_price_to_tick(2062.666, 0.01) - 2062.67).abs() < 1e-9);
+    }
+}

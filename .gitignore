@@ -1,0 +1,15 @@
+.env
+.env.local
+.env.*.local
+config.json
+**/target/
+*.log
+data/
+artifacts/
+*.jsonl
+*.parquet
+.venv/
+__pycache__/
+*.pyc
+.idea/
+.vscode/

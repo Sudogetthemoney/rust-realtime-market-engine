@@ -1,0 +1,34 @@
+{
+  "definition_id": "v5_public_shadow_collector_stage_a_v1",
+  "schema_version": "v5_l1_a_v1",
+  "SHADOW_CAN_SEND_ORDER": false,
+  "PRECONDITION_WAIVED": "PUBLIC_MARKET_DATA_COLLECTION_ONLY",
+  "fees_bps": { "maker": 2.0, "taker": 5.5, "maker_rt": 4.0 },
+  "stage_a": {
+    "bbo_poll_ms": 1000,
+    "bbo_source": "bybit_rest_GET_/v5/market/tickers?category=linear",
+    "trades_source": "bybit_ws_publicTrade_linear",
+    "duration_h": 24,
+    "top_k": 3
+  },
+  "ranking": {
+    "MAKER_RT_FEE_BPS": 4.0,
+    "w": [0.35, 0.25, 0.20, 0.10, 0.10],
+    "EXEC_REF": 2.0,
+    "INT_REF": 500,
+    "VOL_REF": 30.0,
+    "min_active_hours": 18,
+    "min_trades_total": 1000,
+    "two_sided_min": 0.25,
+    "stale_fraction_max": 0.05
+  },
+  "disk_stop_free_gb": 20,
+  "rotation": "hourly",
+  "forbidden_until_stage_b_complete": [
+    "instrument_winner",
+    "projected_30pct_return",
+    "queue_pf",
+    "profitability_verdict",
+    "demo_order_recommendation"
+  ]
+}

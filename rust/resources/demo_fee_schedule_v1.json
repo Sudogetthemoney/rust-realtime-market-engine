@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "kind": "DEMO_EXECUTION_DERIVED",
+  "base": "https://api-demo.bybit.com",
+  "category": "linear",
+  "maker_rate": "0.0002",
+  "taker_rate": "0.00055",
+  "n_maker_observations": 45,
+  "n_taker_observations": 19,
+  "observation_period_ms": {
+    "start": 1786127122164,
+    "end": 1786239009317
+  },
+  "symbols_observed_native": [
+    "ADAUSDT",
+    "APTUSDT",
+    "ARBUSDT",
+    "AVAXUSDT",
+    "BCHUSDT",
+    "ETHUSDT",
+    "HBARUSDT",
+    "NEARUSDT"
+  ],
+  "symbols": [
+    "BTC/USDT:USDT",
+    "ETH/USDT:USDT",
+    "SOL/USDT:USDT",
+    "BNB/USDT:USDT",
+    "XRP/USDT:USDT",
+    "DOGE/USDT:USDT",
+    "ADA/USDT:USDT",
+    "AVAX/USDT:USDT",
+    "DOT/USDT:USDT",
+    "LTC/USDT:USDT",
+    "BCH/USDT:USDT",
+    "TRX/USDT:USDT",
+    "LINK/USDT:USDT",
+    "TON/USDT:USDT",
+    "HBAR/USDT:USDT",
+    "ALGO/USDT:USDT",
+    "ARB/USDT:USDT",
+    "NEAR/USDT:USDT",
+    "APT/USDT:USDT",
+    "ATOM/USDT:USDT"
+  ],
+  "evidence_manifest_sha256": "e70254527494e39c1a91a09233a16e4cb296d257d102718309f7907e2c748a05",
+  "built_at_utc": "2026-08-09T06:33:09.147825+00:00",
+  "notes": "Uniform Trade-execution feeRate across observed DEMO fills; Funding excluded; derived_rate cross-check used exchange feeRate as SOT."
+}

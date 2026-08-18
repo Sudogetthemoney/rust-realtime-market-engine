@@ -1,0 +1,19 @@
+# Neuro-Surgeon Bybit — local Docker run.
+# Copy config.example.json → config.json and .env.example → .env first.
+# Secrets belong in .env, not in config.json.
+
+services:
+  neuro_surgeon_bybit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: neuro_surgeon_bybit:latest
+    container_name: neuro_surgeon_bybit
+    network_mode: host
+    env_file: .env
+    environment:
+      - RUST_LOG=info
+    volumes:
+      - ./data:/app/data
+      - ./config.json:/app/config.json:ro
+    restart: unless-stopped
